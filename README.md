@@ -1,83 +1,110 @@
-<img width="2560" height="1280" alt="899b612c-f08e-40a1-8bfa-dfb7ddc55e72" src="https://github.com/user-attachments/assets/b1d9eb74-0056-4218-b48b-e9214d8299b4" />
+# Caps Pulse Limit
 
-# Caps Pulse
+Форк [ilyamiskov/caps-pulse](https://github.com/ilyamiskov/caps-pulse) → [sonnic93/caps-pulse](https://github.com/sonnic93/caps-pulse).
+Переделка под одну задачу: индикатор Caps Lock показывает состояние **пятичасового лимита Codex**.
 
-Caps Pulse turns your Caps Lock indicator light into a status light for your AI agents. It pulses while the agent is thinking and blinks twice when the agent needs you.
+| Индикатор | Что это значит |
+|---|---|
+| не горит | всё нормально, в лимите есть место |
+| мигает (две короткие вспышки, пауза, повтор) | пятичасовой лимит закончился |
+| горит ровно | то же самое, спокойный режим |
 
-It never turns Caps Lock itself on, so your typing isn't affected.
+Это намеренно не как в оригинале: у оригинала лампа пульсирует, пока агент думает,
+и мигает, когда агент закончил. Здесь агенты не отслеживаются вообще — только лимит.
 
-## Works with
+## Форк и обновления
 
-- Claude and ChatGPT apps for Mac
-- Claude Code and Codex in Terminal or a code editor
+Проект живёт в форке **[sonnic93/caps-pulse](https://github.com/sonnic93/caps-pulse)**,
+ветка по умолчанию — `limit`. Обновления идут из его релизов, а не из upstream:
 
-## Requirements
+- `Updates.repository = "sonnic93/caps-pulse"` (см. `Sources/Updates.swift`): на GitHub
+  смотрятся `releases/latest`, страница релизов и changelog этого форка;
+- «Check for Updates» сравнивает `CFBundleShortVersionString` с последним тегом
+  релиза (`v1.2.0` → `1.2.0`): версия выше — предложит скачать, равная — «You’re
+  up to date», нет релиза или сети — «Couldn’t check»;
+- автообновление — при запуске и раз в сутки (переключатель «Automatically check
+  for updates» в меню, по умолчанию включён);
+- upstream-релизы больше не упоминаются: установленный upstream заменил бы лампу
+  обратно на пульс агентов.
 
-- a MacBook with Apple silicon, for its built-in keyboard
-- macOS 26 or later
-- Claude and ChatGPT set to English
+### Как выпустить новую версию
 
-## Install
-
-1. Download [Caps-Pulse.dmg](https://github.com/ilyamiskov/caps-pulse/releases/latest/download/Caps-Pulse.dmg) and open it.
-2. Drag Caps Pulse into the Applications folder.
-3. Open it from there. If macOS blocks it, click Done, then go to System Settings → Privacy & Security, scroll down and click Open Anyway.
-4. Click the key icon in the menu bar, then Connect next to Claude or ChatGPT, and follow the steps. macOS needs your permission before Caps Pulse can see when an app is working. On macOS 27.3 and later, you can limit that to Claude and ChatGPT.
-
-If you use Codex, it also asks you to trust the new hooks once. Type `/hooks` in Codex to do that.
-
-To update, quit Caps Pulse and do the same with the new version. macOS may ask you to give permission again.
-
-### Install from Terminal
-
-Paste this into Terminal and press Return. It downloads the latest version, puts it in the Applications folder and opens it. To update, run it again.
-
+```bash
+# 1. поднять версию в build.sh (CFBundleShortVersionString, CFBundleVersion)
+# 2. собрать и упаковать
+./build.sh
+ditto -c -k --keepParent "build/Caps Pulse Limit.app" build/Caps-Pulse-Limit.zip
+# 3. закоммитить, залить и создать релиз
+git push origin limit
+gh release create v1.2.1 build/Caps-Pulse-Limit.zip --title "Caps Pulse Limit 1.2.1" \
+  --notes "…" --target limit
 ```
-curl -fsSL https://raw.githubusercontent.com/ilyamiskov/caps-pulse/main/install.sh | bash
+
+После выхода тега `v1.2.1` приложение на этом Mac само предложит обновиться:
+алерт «A new version is available!» с кнопкой Download (открывает страницу релиза).
+
+## Как это работает
+
+- Раз в 30 секунд (пока лимит исчерпан) или раз в 60 секунд (пока есть место) приложение
+  запускает локальный `codex app-server` из ChatGPT.app, спрашивает
+  `account/rateLimits/read` и сразу закрывает его. Никаких постоянных демонов.
+- Смотрится только `rateLimits.primary`, окно **5 часов** (`windowDurationMins == 300`).
+  Недельное окно (`secondary`) не трогаем.
+- «Лимит закончился» = `usedPercent >= 100` и время сброса ещё не наступило
+  (`resetsAt` в будущем). Как только оно прошло — индикатор гаснет.
+- Если прочитать не удалось (нет Codex, нет сети, поменялся протокол) — лампа
+  остаётся в последнем известном состоянии, а меню показывает «Couldn’t read…».
+- Caps Lock при этом не включается: используется тот же пассивный IOHID-клиент и
+  свойство `HIDCapsLockLED`, что и в оригинале.
+
+## Меню
+
+- **Codex limit**: `100% used`, время сброса, кнопка **Refresh**, легенда лампы.
+- **General**: вход при логине, значок в Dock, значок в строке меню, горячая клавиша
+  (по умолчанию `⌃⌥L` — при скрытом значке она его возвращает, а не выключает лампу).
+- **Light → Test**: 8 секунд показывает «Blinking» или «On» вручную.
+- **Updates**: версия и «Check for Updates» (сравнение с релизами форка),
+  переключатель автоматической проверки.
+
+## Сборка и проверка
+
+```bash
+./build.sh                      # build/Caps Pulse Limit.app
+./build-test.sh /путь/к/скрипту # QA-копия, читающая лимит из скрипта
+"build/Caps Pulse Limit.app/Contents/MacOS/CapsPulse" --self-test
 ```
 
-You can read [install.sh](install.sh) first to see what it does. You still connect Claude and ChatGPT as in step 4.
+`--self-test` печатает: какой `codex` найден, результат чтения лимита и последний
+релиз форка (`latest release: 1.2.0, newer than 1.2.0: false`).
 
-## Use
+Нужны только Command Line Tools: `swiftc` + `iconutil`, без Xcode.
+Из-за этого в коде нет `@State` (макрос SwiftUI), а `@MainActor` снят — вместо них
+обычные объекты и основной поток.
 
-Click the key icon in the menu bar for the settings. `⌃⌥L` turns Caps Pulse on and off in any app, and you can change that shortcut in the menu.
+## Отличия от оригинала
 
-To hide the key icon, turn off Show menu bar icon. The light keeps working. To see the menu again, open Caps Pulse from the Applications folder.
+Файлы `AgentWatcher.swift`, `AgentTracker.swift`, `TerminalAgents.swift`,
+`SetupView.swift` удалены. Добавлены `CodexLimit.swift` (чтение лимита через
+`codex app-server`) и `LimitMonitor.swift` (опрос и состояние). `Light.swift`
+упрощён до двух режимов без пульса. `AppDelegate.swift` и `PanelView.swift`
+переписаны под лимит.
 
-| Light | Meaning |
-| --- | --- |
-| Pulses slowly | An agent is working |
-| Blinks twice, repeatedly | An agent is done or needs your answer |
-| Off | Nothing is happening |
+## Предупреждения
 
-It doesn't blink for a finished answer if you're already in that app.
+- Протокол `codex app-server` — экспериментальный (`[experimental]` в справке).
+  Если Codex его поменяет, приложение просто перестанет видеть лимит.
+- Исходный код Caps Pulse лицензирован «all rights reserved»: его можно читать и
+  запускать, но не распространять и не переиспользовать. Форк на GitHub нужен для
+  личных обновлений и не делает код открытым.
+- Контроль светодиода — недокументированный API IOKit; обновление macOS может его сломать.
 
-## Privacy
+## Проверено на этом Mac (30.12.2026)
 
-Caps Pulse runs only on your Mac and does not collect any data.
-
-- It goes online only to check for updates. Once a day, and when you choose Check for Updates, it asks GitHub for the latest version and what’s new in it. You can turn the daily check off in the menu.
-- In Claude and ChatGPT, it looks for buttons such as Stop and Allow by their names. It does not read your conversations.
-- For Claude Code and Codex, it adds hooks to `~/.claude/settings.json` and `~/.codex/hooks.json`, after saving a backup. They tell Caps Pulse when a turn starts, ends or needs you. It keeps no prompts or answers.
-
-To remove the hooks, delete the entries that contain `CapsPulse --hook`.
-
-## Good to know
-
-- The light can only be on or off, so the pulse is made of very short flashes.
-- Apple doesn't document the way this app controls the light, so a macOS update could break it.
-- Only chats that are open on screen are followed.
-
-## Contributing
-
-By sending a change, you agree that it can be used in Caps Pulse in any way, including in future versions under a different license.
-
-## Thank you
-
-- [@mfauzaan](https://github.com/mfauzaan) for the option to hide the menu bar icon and support for the Rex terminal
-
-## License
-
-© 2026 Ilya Miskov. All rights reserved. You may use the app and read its code, but not reuse the code. See [LICENSE.md](LICENSE.md) and [THIRD-PARTY.md](THIRD-PARTY.md).
-
-Made by [@ilyamiskov](https://x.com/ilyamiskov). Not affiliated with Anthropic, OpenAI or Apple.
+- `--self-test`: лимит читается из ChatGPT.app (`100% used`, сброс 15:25),
+  последний релиз форка `1.2.0` распознан, «newer» = false.
+- С реальным лимитом индикатор мигает (паттерн снят опросом `HIDCapsLockLED`).
+- С подменённым лимитом 40% индикатор не горит (QA-сборка, `build-test.sh`).
+- Меню открывается: «Five-hour limit — 100% used, resets at 15:25».
+- Значок в строке меню и в Dock — из переделанной сборки; оригинальный `.icon`
+  требует `actool` из Xcode, которого здесь нет, поэтому нарисована простая
+  иконка: тёмный квадрат с зелёной точкой.
