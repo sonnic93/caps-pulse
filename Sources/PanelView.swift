@@ -1,23 +1,19 @@
 import SwiftUI
 
-/// One row at the top of the menu.
-struct AppRow: Identifiable {
-    let name: String
-    var icon: NSImage?          // nil when the app isn't on this Mac
-    var connected: Bool
-    var id: String { name }
+/// What the menu says about the Codex limit.
+enum LimitStatus: Equatable {
+    case checking
+    case normal
+    case limitUsed(CodexLimit.Snapshot)
+    case unreadable(String)
 }
 
 /// What the menu shows. The app delegate keeps it up to date.
-@MainActor
 final class PanelModel: ObservableObject {
-    @Published var turnedOn = true
+    @Published var limit: LimitStatus = .checking
     @Published var shortcut = ""
     @Published var shortcutWorks = true
     @Published var recording = false       // waiting for a new shortcut
-    @Published var finished: [String] = []     // agents that are done
-    @Published var asking: [String] = []       // agents waiting for an answer
-    @Published var apps: [AppRow] = []
     @Published var testing = false
     @Published var testProgress = 0.0      // 0 to 1
     @Published var launchAtLogin = false
@@ -27,19 +23,16 @@ final class PanelModel: ObservableObject {
     @Published var newVersion: String?     // when there is one to download
 }
 
-@MainActor
 struct PanelActions {
-    var toggleOn: () -> Void
     var changeShortcut: () -> Void
-    var stopBlinking: () -> Void
-    var test: (Pulser.Mode) -> Void
+    var test: (LightMode) -> Void
+    var refresh: () -> Void
     var toggleLogin: () -> Void
     var toggleDock: () -> Void
     var toggleMenuBar: () -> Void
     var checkForUpdates: () -> Void
     var toggleAutomaticUpdates: () -> Void
     var download: () -> Void
-    var setUp: () -> Void
     var about: () -> Void
     var quit: () -> Void
 }
@@ -54,7 +47,7 @@ private let highlightInset: CGFloat = 5
 /// own switches draw in color. The app you are using keeps the keyboard.
 ///
 /// It also holds the menu at a fixed distance from the menu bar. macOS opens a
-/// menu right at the bar and has no setting for the gap.
+/// menu right at the bar and has no setting for that gap.
 final class MenuHostingView<Content: View>: NSHostingView<Content> {
     /// Where the top of the menu belongs, in screen coordinates.
     var wantedTop: (() -> CGFloat?)?
@@ -138,11 +131,21 @@ final class MenuHostingView<Content: View>: NSHostingView<Content> {
     }
 }
 
+/// Where the pointer is. `@State` is a SwiftUI macro the Command Line Tools
+/// can't expand, so this plain observable object does the same job.
+final class PointedAt: ObservableObject {
+    @Published var row: String?
+}
+
 /// Sits inside a real menu, which supplies the glass, border and corners.
 struct PanelView: View {
     @ObservedObject var model: PanelModel
     let actions: PanelActions
-    @State private var pointedAt: String?      // the row under the pointer
+    @StateObject private var pointed = PointedAt()      // the row under the pointer
+    private var pointedAt: String? {
+        get { pointed.row }
+        nonmutating set { pointed.row = newValue }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -181,27 +184,11 @@ struct PanelView: View {
 
     private var settings: some View {
         VStack(alignment: .leading, spacing: 11) {
-            title("Connections")
-            connectSection
+            title("Codex limit")
+            limitSection
 
             title("General")
             card {
-                row("Enable Caps Pulse") {
-                    toggle("Enable Caps Pulse", model.turnedOn, actions.toggleOn)
-                }
-                ForEach(model.asking, id: \.self) { name in
-                    line
-                    row("\(name) needs an answer") {
-                        Button("Stop Blinking", action: actions.stopBlinking)
-                    }
-                }
-                if !model.finished.isEmpty {
-                    line
-                    row("\(model.finished.joined(separator: " and ")) finished") {
-                        Button("Stop Blinking", action: actions.stopBlinking)
-                    }
-                }
-                line
                 row("Launch at login") {
                     toggle("Launch at login", model.launchAtLogin, actions.toggleLogin)
                 }
@@ -225,8 +212,8 @@ struct PanelView: View {
             card {
                 row("Test", "Plays for 8 seconds.", progress: model.testing ? model.testProgress : nil) {
                     HStack(spacing: 6) {
-                        Button("Thinking") { actions.test(.thinking) }
-                        Button("Waiting") { actions.test(.attention) }
+                        Button("Blinking") { actions.test(.blinking) }
+                        Button("On") { actions.test(.steady) }
                     }
                     .fixedSize()            // never cut off a button's name
                     .disabled(model.testing)
@@ -256,54 +243,57 @@ struct PanelView: View {
         .padding(.bottom, 10)
     }
 
-    // MARK: Pieces
-
-    /// The apps and whether Caps Pulse can see them. Both buttons open the
-    /// window that explains how to connect.
-    private var connectSection: some View {
+    /// What the Caps Lock light is showing, and the five-hour limit behind it.
+    private var limitSection: some View {
         card {
-            ForEach(model.apps) { app in
-                if app.id != model.apps.first?.id { line }
-                HStack(spacing: 6) {
-                    icon(of: app).frame(width: 24, height: 24).accessibilityHidden(true)
-                    Text(app.name)
-                    Spacer(minLength: 0)
-                    connectButton(app)
+            row("Five-hour limit", limitText) {
+                HStack(spacing: 8) {
+                    if case .limitUsed(let snapshot) = model.limit {
+                        Text("of 100% used · resets at \(Self.clock(snapshot.resetsAt))")
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("Refresh", action: actions.refresh)
                 }
-                .padding(.leading, 10)      // real icons have clear space around them
-                .padding(.trailing, 12)
-                .padding(.vertical, 8)      // as tall as the rows with a switch
             }
+            line
+            HStack(spacing: 12) {
+                legend(swatch: .blinking)
+                legend(swatch: .steady)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
     }
 
-    @ViewBuilder private func icon(of app: AppRow) -> some View {
-        if let icon = app.icon {
-            Image(nsImage: icon).resizable().interpolation(.high)
-        } else {
-            TerminalTile(size: 19)
+    private var limitText: String {
+        switch model.limit {
+        case .checking: return "Checking…"
+        case .normal: return "Normal"
+        case .limitUsed(let snapshot): return "\(snapshot.usedPercent)% used"
+        case .unreadable: return "Couldn’t read the Codex limit"
         }
     }
 
-    @ViewBuilder private func connectButton(_ app: AppRow) -> some View {
-        if app.connected {
-            Button(action: actions.setUp) {
-                HStack(spacing: 5) {
-                    Text("Connected").foregroundStyle(.secondary)
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                }
-                .frame(height: 24)          // easier to hit than the text alone
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(app.name) connected")
-        } else {
-            Button("Connect", action: actions.setUp)
-                .buttonStyle(.borderedProminent)
-                .frame(height: 24)          // keeps both kinds of rows equally tall
-                .accessibilityLabel("Connect \(app.name)")
+    private func legend(swatch: LightMode) -> some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(swatch == .steady ? Color.accentColor : .secondary)
+                .frame(width: 8, height: 8)
+            Text(swatch == .blinking ? "Blinking: limit reached" : "On: limit reached")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
         }
     }
+
+    private static func clock(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.timeStyle = .short
+        formatter.dateStyle = .none
+        return formatter.string(from: date)
+    }
+
+    // MARK: Pieces
 
     private func title(_ text: String) -> some View {
         Text(text)

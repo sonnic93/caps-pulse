@@ -3,14 +3,23 @@ import AppKit
 /// Asks GitHub which version is the latest, when you choose Check for Updates
 /// and, unless you turn that off, once a day. Sends nothing about you, and
 /// installs nothing by itself: the button opens the download page.
-@MainActor
+///
+/// This build follows the releases of its own fork, not of the upstream Caps
+/// Pulse: an upstream release would replace it with the original behaviour.
+// (plain: compiled without the SwiftUIMacros plugin)
 final class Updates: NSObject {
     enum Answer { case newer(String), upToDate, failed }
 
-    private static let page = URL(string: "https://github.com/ilyamiskov/caps-pulse/releases/latest")!
-    private static let changelog = URL(string: "https://github.com/ilyamiskov/caps-pulse/releases")!
-    private static let source = URL(string:
-        "https://api.github.com/repos/ilyamiskov/caps-pulse/releases/latest")!
+    /// The releases of this fork. Can be overridden at build time, for a
+    /// different fork or a test.
+    static let repository = "sonnic93/caps-pulse"
+    static let pageAddress = "https://github.com/\(repository)/releases/latest"
+    static let changelogAddress = "https://github.com/\(repository)/releases"
+    static let sourceAddress = "https://api.github.com/repos/\(repository)/releases/latest"
+
+    private static let page = URL(string: pageAddress)!
+    private static let changelog = URL(string: changelogAddress)!
+    private static let source = URL(string: sourceAddress)!
 
     private let saved = UserDefaults.standard
     private let changed: () -> Void
@@ -25,15 +34,8 @@ final class Updates: NSObject {
         super.init()
     }
 
-    /// The daily check. On unless you turned it off.
-    var isAutomatic: Bool {
-        get { saved.object(forKey: "checkForUpdates") as? Bool ?? true }
-        set {
-            saved.set(newValue, forKey: "checkForUpdates")
-            if newValue { saved.removeObject(forKey: "lastUpdateCheck") }      // so it checks now
-            checkIfDue()
-        }
-    }
+    /// The automatic check. On unless you turned it off.
+    private(set) var automatic = true
 
     /// The newer version, if there is one.
     var available: String? {
@@ -51,6 +53,7 @@ final class Updates: NSObject {
     }
 
     func start() {
+        automatic = saved.object(forKey: "checkForUpdates") as? Bool ?? true
         checkIfDue()
         let timer = Timer(timeInterval: 3600, target: self, selector: #selector(checkIfDue),
                           userInfo: nil, repeats: true)
@@ -59,11 +62,19 @@ final class Updates: NSObject {
         self.timer = timer
     }
 
+    /// Turns the automatic check on or off. Turning it on checks right away.
+    func setAutomatic(_ on: Bool) {
+        automatic = on
+        saved.set(on, forKey: "checkForUpdates")
+        if on { saved.removeObject(forKey: "lastUpdateCheck") }      // so it checks now
+        checkIfDue()
+    }
+
     func openPage() { NSWorkspace.shared.open(Self.page) }
     func openChangelog() { NSWorkspace.shared.open(Self.changelog) }
 
     @objc private func checkIfDue() {
-        guard isAutomatic, !checking else { return }
+        guard automatic, !checking else { return }
         let last = saved.object(forKey: "lastUpdateCheck") as? Date ?? .distantPast
         let age = Date().timeIntervalSince(last)
         guard age > 24 * 3600 || age < 0 else { return }
@@ -99,13 +110,18 @@ final class Updates: NSObject {
     }
 
     private static func load() async -> Release? {
+        await load(from: source)
+    }
+
+    /// Reads one releases/latest answer. `url` can be a local file, for a test.
+    static func load(from url: URL) async -> Release? {
         let settings = URLSessionConfiguration.ephemeral        // no cookies, nothing stored
         settings.timeoutIntervalForRequest = 10
         let session = URLSession(configuration: settings)
         defer { session.finishTasksAndInvalidate() }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let (data, response) = try? await session.data(from: source),
+        guard let (data, response) = try? await session.data(from: url),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let answer = try? decoder.decode(Answered.self, from: data) else { return nil }
         let tag = answer.tag_name

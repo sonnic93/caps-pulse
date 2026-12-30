@@ -5,7 +5,6 @@ import Carbon.HIToolbox
 /// reports only this combination, so it needs no permission and no other keys
 /// are ever seen. Other keys are read only while a new one is being chosen in
 /// the open menu.
-@MainActor
 final class Shortcut {
     struct Combo: Codable, Equatable {
         var key: UInt32

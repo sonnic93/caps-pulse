@@ -6,3 +6,4 @@ _to_delete/
 *.command
 Installer/
 Release Notes.md
+build/

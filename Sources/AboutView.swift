@@ -9,7 +9,7 @@ struct AboutView: View {
     var body: some View {
         VStack(spacing: 0) {
             AppIcon().frame(width: 70, height: 70).padding(8.5)
-            Text("Caps Pulse")
+            Text("Caps Pulse Limit")
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(Color(nsColor: .labelColor))
                 .padding(.top, 5)
@@ -18,12 +18,20 @@ struct AboutView: View {
                 .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                 .padding(.top, 5)
             description.padding(.top, 18)
-            HStack(spacing: 0) {
-                Text("Made by ")
-                Link("@ilyamiskov", destination: URL(string: "https://x.com/ilyamiskov")!)
-                    .foregroundStyle(Color(nsColor: .labelColor))     // white, or black in light mode
-                    .pointerStyle(.link)
-                Text(". All rights reserved.")
+            VStack(spacing: 2) {
+                HStack(spacing: 0) {
+                    Text("Based on Caps Pulse by ")
+                    Link("@ilyamiskov", destination: URL(string: "https://x.com/ilyamiskov")!)
+                        .foregroundStyle(Color(nsColor: .labelColor))     // white, or black in light mode
+                        .pointerStyle(.link)
+                    Text(". All rights reserved.")
+                }
+                HStack(spacing: 0) {
+                    Text("Updates from ")
+                    Link("sonnic93/caps-pulse", destination: URL(string: "https://github.com/sonnic93/caps-pulse")!)
+                        .foregroundStyle(Color(nsColor: .labelColor))
+                        .pointerStyle(.link)
+                }
             }
             .font(.system(size: 12))
             .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
@@ -38,11 +46,12 @@ struct AboutView: View {
     private var description: some View {
         VStack(alignment: .leading, spacing: 0) {
             paragraph("light.max", "Caps Pulse turns your Caps Lock indicator light "
-                + "into a status light for your AI agents. It pulses while the agent is thinking "
-                + "and blinks twice when the agent needs you.")
+                + "into a status light for the Codex five-hour limit. The light is off while "
+                + "there is room, blinks when the limit is used up, and then stays on.")
             Divider().padding(.horizontal, 12)
             paragraph("lock.fill", "This app runs only on your Mac and does not collect any data. "
-                + "It goes online only to check for updates.")
+                + "It reads the limit from the local Codex app server and goes online only to "
+                + "check for updates on GitHub.")
         }
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
@@ -63,8 +72,7 @@ struct AboutView: View {
         .padding(.vertical, 10)
     }
 
-    @MainActor
-    static func makeWindow() -> NSWindow { .plain("About Caps Pulse", AboutView()) }
+        static func makeWindow() -> NSWindow { .plain("About Caps Pulse", AboutView()) }
 }
 
 /// The app's icon. Follows light and dark mode. The one macOS hands to an app

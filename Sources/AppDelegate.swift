@@ -2,37 +2,23 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
-    private let pulser = Pulser()
-    private let agents = [AgentTracker(.claude), AgentTracker(.chatGPT)]
-    private let watchQueue = DispatchQueue(label: "caps-pulse.watch", qos: .utility)
+    private let light = Light()
+    private let monitor = LimitMonitor()
     private var statusItem: NSStatusItem!
     private var signals: [DispatchSourceSignal] = []
-    private var timer: Timer?
-    private var code = TerminalAgents.Status()
-    private var testMode: Pulser.Mode?
+    private var testMode: LightMode?
     private let model = PanelModel()
     private let statusMenu = NSMenu()
     private var panelView: MenuHostingView<PanelView>?
     private var menuIsOpen = false
     private var aboutWindow: NSWindow?
-    private var setupWindow: NSWindow?
     private var whatsNewWindow: NSWindow?
     private static let menuGap: CGFloat = 1      // between the menu bar and the menu
     private var testNumber = 0
     private var testStarted = Date.distantPast
     private var testTimer: Timer?
     private static let testLength = 8.0
-    private var turnedOn = true
-    private var turnedOnAt = Date.distantPast
-    private var checkingCode = false
-    private var lastCodeCheck = Date.distantPast
-    private let accessQueue = DispatchQueue(label: "caps-pulse.access", qos: .utility)
-    private var checkingAccess = false
-    private var connected: Set<String> = []      // names of the apps it may look at
-    private var accessTimer: Timer?
-    private var lastToggle = Date.distantPast
     private var showInDock = false
     private var showInMenuBar = true
     private var shortcut: Shortcut?
@@ -40,25 +26,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var updateAnswer: Updates.Answer?       // to a check you asked for
     private var askingForUpdates = false
     private var updateCameByItself = false
-
-    /// Where terminal agents usually run.
-    private static let codeApps: Set<String> = [
-        "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
-        "dev.warp.Warp-Stable", "net.kovidgoyal.kitty", "com.github.wez.wezterm",
-        "org.alacritty", "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92",
-        "dev.zed.Zed", "com.apple.dt.Xcode", "com.superlogical.rex",
-    ]
+    /// What the menu shows about the limit.
+    private var limitStatus = LimitStatus.checking
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = MenuIcon.make()
 
         let saved = UserDefaults.standard
-        if let value = saved.object(forKey: "turnedOn") as? Bool { turnedOn = value }
         showInDock = saved.bool(forKey: "showInDock")
         if let value = saved.object(forKey: "showInMenuBar") as? Bool { showInMenuBar = value }
         updateMenuBarIcon()
-        statusItem.button?.appearsDisabled = !turnedOn
 
         // Only visible while the app is in the Dock.
         let appMenu = NSMenu()
@@ -70,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         mainMenu.addItem(withTitle: "Window", action: nil, keyEquivalent: "").submenu = windowMenu
         NSApp.mainMenu = mainMenu
         NSApp.setActivationPolicy(showInDock ? .regular : .accessory)
-        shortcut = Shortcut { [weak self] in self?.toggleOn() }
+        shortcut = Shortcut { [weak self] in self?.toggleMenuBar() }
         let updates = Updates(changed: { [weak self] in self?.showUpdate() },
                               found: { [weak self] in self?.announce($0) })
         self.updates = updates
@@ -85,21 +63,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             signals.append(source)
         }
 
-        watchQueue.async {
-            TerminalAgents.clearAllWaiting()       // from before this launch
-            TerminalAgents.connectAll()
-        }
-        let timer = Timer(timeInterval: 0.1, target: self, selector: #selector(check),
-                          userInfo: nil, repeats: true)
-        timer.tolerance = 0.01
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
-        checkAccess()
+        // The light follows the Codex limit only, and the menu always shows it.
+        monitor.changed = { [weak self] _ in self?.applyMonitor() }
+        monitor.start()
+        applyMonitor()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        pulser.shutDown()
-        agents.forEach { $0.shutDown() }
+        monitor.stop()
+        light.shutDown()
     }
 
     /// Clicking the Dock icon, or opening the app again, opens the menu in the
@@ -119,117 +91,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return menu
     }
 
-    // MARK: Watching
+    // MARK: Limit
 
-    @objc private func check() {
-        guard turnedOn else { return }
-        let front = Self.frontApp
-        for agent in agents {
-            agent.check(inFront: agent.agent.owns(front)) { [weak self] in self?.updateLight() }
-        }
-        checkCode(front)
-    }
-
-    private func checkCode(_ front: String) {
-        guard !checkingCode, Date().timeIntervalSince(lastCodeCheck) >= 0.25 else { return }
-        lastCodeCheck = Date()
-        checkingCode = true
-        watchQueue.async {
-            let latest = TerminalAgents.status()
-            DispatchQueue.main.async {
-                self.checkingCode = false
-                guard self.turnedOn else { return }
-                var status = latest
-                let seen = status.finished.filter { Self.isLooking(at: $0, in: front) }
-                if !seen.isEmpty {
-                    status.finished.removeAll { seen.contains($0) }
-                    self.watchQueue.async { TerminalAgents.clearFinished(seen) }
-                }
-                let gone = Set(status.finished + status.asking).filter { !Self.canRun($0) }
-                if !gone.isEmpty {
-                    status.finished.removeAll { gone.contains($0) }
-                    status.asking.removeAll { gone.contains($0) }
-                    self.watchQueue.async { TerminalAgents.clearWaiting(Array(gone)) }
-                }
-                self.code = status
-                self.updateLight()
+    /// Takes the current state from the monitor and shows it.
+    private func applyMonitor() {
+        switch monitor.mode {
+        case .off:
+            limitStatus = monitor.lastError.map { .unreadable($0) } ?? .normal
+        case .blinking, .steady:
+            if let snapshot = monitor.snapshot {
+                limitStatus = .limitUsed(snapshot)
             }
         }
+        updateLight()
+        refreshPanel()
+        if menuIsOpen { DispatchQueue.main.async { self.fitPanel() } }
     }
 
-    private static func isLooking(at prefix: String, in front: String) -> Bool {
-        if codeApps.contains(front) { return true }
-        return (prefix == TerminalAgent.codex.prefix ? Agent.chatGPT : Agent.claude).owns(front)
+    private func updateLight() {
+        light.set(testMode ?? monitor.mode)
     }
 
-    /// Whether any app is open that this terminal agent could be running in.
-    /// Without one, whatever it was waiting for is over.
-    private static func canRun(_ prefix: String) -> Bool {
-        let app = prefix == TerminalAgent.codex.prefix ? Agent.chatGPT : Agent.claude
-        return !app.running.isEmpty || NSWorkspace.shared.runningApplications.contains {
-            codeApps.contains($0.bundleIdentifier ?? "")
-        }
-    }
-
-    /// The app in use. Clicking the Dock icon makes Caps Pulse itself the front
-    /// app, which must not count as leaving an agent.
-    private static var lastFront = ""
-    private static var frontApp: String {
-        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-        if front != Bundle.main.bundleIdentifier { lastFront = front }
-        return lastFront
-    }
-
-    private var asking: [String] {
-        agents.filter { $0.asking }.map { $0.agent.name }
-            + TerminalAgent.all.filter { code.asking.contains($0.prefix) }.map { $0.name }
-    }
-    private var thinking: Bool { agents.contains { $0.thinking } || code.working }
-    private var finished: [String] {
-        var names = agents.filter { $0.finished }.map { $0.agent.name }
-        names += TerminalAgent.all.filter { code.finished.contains($0.prefix) }.map { $0.name }
-        return names
-    }
-
-    // MARK: Connections
-
-    @objc private func checkAccess() {
-        guard !checkingAccess else { return }
-        checkingAccess = true
-        let list = agents.map { $0.agent }
-        accessQueue.async {
-            let found = list.filter { Access.check($0) == .connected }.map { $0.name }
-            DispatchQueue.main.async {
-                self.checkingAccess = false
-                self.connected = Set(found)
-                for index in self.model.apps.indices {
-                    let connected = found.contains(self.model.apps[index].name)
-                    if self.model.apps[index].connected != connected {
-                        self.model.apps[index].connected = connected
-                    }
-                }
-            }
-        }
-    }
-
-    private func updateLight(instantly: Bool = false) {
-        let finished = self.finished, asking = self.asking
-        let mode: Pulser.Mode = !asking.isEmpty || !finished.isEmpty ? .attention : (thinking ? .thinking : .off)
-        // Turning the app on takes effect at once, without the fade.
-        let fresh = Date().timeIntervalSince(turnedOnAt) < 1
-        pulser.setMode(testMode ?? mode, instantly: instantly || fresh)
-        var resize = false
-        if model.finished != finished {
-            model.finished = finished
-            resize = true
-        }
-        if model.asking != asking {
-            model.asking = asking
-            resize = true
-        }
-        if menuIsOpen, resize {
-            DispatchQueue.main.async { self.fitPanel() }     // a row came or went
-        }
+    @objc private func refreshLimit() {
+        monitor.refreshNow()
     }
 
     // MARK: Menu
@@ -238,10 +122,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// are one custom item in it.
     private func setUpMenu() {
         let actions = PanelActions(
-            toggleOn: { [weak self] in self?.toggleOn() },
             changeShortcut: { [weak self] in self?.changeShortcut() },
-            stopBlinking: { [weak self] in self?.stopBlinking() },
             test: { [weak self] in self?.test($0) },
+            refresh: { [weak self] in self?.refreshLimit() },
             toggleLogin: { [weak self] in self?.toggleLogin() },
             toggleDock: { [weak self] in self?.toggleDock() },
             toggleMenuBar: { [weak self] in self?.toggleMenuBar() },
@@ -249,14 +132,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 self?.afterMenuCloses { [weak self] in self?.checkForUpdates() }
             },
             toggleAutomaticUpdates: { [weak self] in
-                self?.updates?.isAutomatic.toggle()
+                self?.updates?.setAutomatic(!(self?.updates?.automatic ?? true))
                 self?.refreshPanel()
             },
             download: { [weak self] in
                 self?.afterMenuCloses { [weak self] in self?.updates?.openPage() }
-            },
-            setUp: { [weak self] in
-                self?.afterMenuCloses { [weak self] in self?.showSetup() }
             },
             about: { [weak self] in
                 self?.afterMenuCloses { [weak self] in self?.showAbout() }
@@ -300,23 +180,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func refreshPanel() {
-        model.turnedOn = turnedOn
+        model.limit = limitStatus
         model.shortcut = shortcut?.combo.text ?? ""
         model.shortcutWorks = shortcut?.isWorking ?? false
         model.recording = shortcut?.isRecording ?? false
-        model.apps = agents.map { tracker in
-            AppRow(name: tracker.agent.name,
-                   icon: tracker.agent.location.map { NSWorkspace.shared.icon(forFile: $0.path) },
-                   connected: connected.contains(tracker.agent.name))
-        }
         model.launchAtLogin = SMAppService.mainApp.status == .enabled
         model.showInDock = showInDock
         model.showInMenuBar = showInMenuBar
-        model.automaticUpdates = updates?.isAutomatic ?? true
+        model.automaticUpdates = updates?.automatic ?? true
         model.newVersion = updates?.available
     }
 
-    private func afterMenuCloses(_ action: @escaping @MainActor () -> Void) {
+    private func afterMenuCloses(_ action: @escaping () -> Void) {
         statusMenu.cancelTrackingWithoutAnimation()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { action() }
     }
@@ -324,20 +199,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func menuWillOpen(_ menu: NSMenu) {
         if menu === statusMenu {
             menuIsOpen = true
-            checkAccess()
-            let timer = Timer(timeInterval: 2, target: self, selector: #selector(checkAccess),
-                              userInfo: nil, repeats: true)
-            RunLoop.main.add(timer, forMode: .common)       // the open menu holds up the usual mode
-            accessTimer?.invalidate()
-            accessTimer = timer
+            monitor.refreshNow()        // so the numbers are as fresh as possible
         }
     }
 
     func menuDidClose(_ menu: NSMenu) {
         if menu === statusMenu {
             menuIsOpen = false
-            accessTimer?.invalidate()
-            accessTimer = nil
             shortcut?.cancel()
             perform(#selector(updateMenuBarIcon), with: nil, afterDelay: 0)
         }
@@ -353,9 +221,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         menu.removeAllItems()
         add(menu, "Check for Updates…", #selector(checkForUpdates))
         add(menu, "About Caps Pulse", #selector(showAbout))
-        add(menu, "Connect Apps…", #selector(showSetup))
-        menu.addItem(.separator())
-        add(menu, turnedOn ? "Turn Off" : "Turn On", #selector(toggleOn))
         menu.addItem(.separator())
         add(menu, "Quit Caps Pulse", #selector(quit), key: "q")
     }
@@ -370,26 +235,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     // MARK: Choices
-
-    /// Off means fully off: Claude is no longer checked and the light is left alone.
-    @objc private func toggleOn() {
-        // With the list open, one key press can arrive twice.
-        guard Date().timeIntervalSince(lastToggle) > 0.3 else { return }
-        lastToggle = Date()
-        turnedOn.toggle()
-        UserDefaults.standard.set(turnedOn, forKey: "turnedOn")
-        statusItem.button?.appearsDisabled = !turnedOn
-        agents.forEach { $0.reset() }
-        code = TerminalAgents.Status()
-        if turnedOn { watchQueue.async { TerminalAgents.clearAllWaiting() } }
-        testMode = nil
-        testNumber += 1
-        testTimer?.invalidate()
-        model.testing = false
-        turnedOnAt = turnedOn ? Date() : .distantPast
-        updateLight(instantly: true)
-        refreshPanel()
-    }
 
     private func changeShortcut() {
         guard let shortcut = shortcut else { return }
@@ -413,11 +258,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func toggleMenuBar() {
-        showInMenuBar.toggle()
+        // The shortcut would hide the only way back, so it simply shows the icon.
+        if !showInMenuBar {
+            showInMenuBar = true
+            UserDefaults.standard.set(showInMenuBar, forKey: "showInMenuBar")
+            updateMenuBarIcon()
+            refreshPanel()
+            fitPanel()                  // a line of help came or went
+            return
+        }
+        showInMenuBar = false
         UserDefaults.standard.set(showInMenuBar, forKey: "showInMenuBar")
         updateMenuBarIcon()
         refreshPanel()
-        fitPanel()                  // a line of help came or went
+        fitPanel()
     }
 
     @objc private func checkForUpdates() {
@@ -452,13 +306,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         case .newer(let version):
             updates.markAnnounced(version)
             alert.messageText = "A new version is available!"
-            alert.informativeText = "Caps Pulse \(version) is out! Your current version is: \(Updates.present)."
+            alert.informativeText = "Caps Pulse Limit \(version) is out! Your current version is: \(Updates.present)."
             alert.addButton(withTitle: "Download")
             alert.addButton(withTitle: "Later").keyEquivalent = "\u{1b}"      // Escape
             alert.addButton(withTitle: "What’s New?")
         case .upToDate:
             alert.messageText = "You’re up to date!"
-            alert.informativeText = "Caps Pulse \(Updates.present) is currently the newest version available."
+            alert.informativeText = "Caps Pulse Limit \(Updates.present) is currently the newest version available."
             alert.addButton(withTitle: "OK")
             alert.addButton(withTitle: "What’s New?")
         case .failed:
@@ -501,19 +355,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if menuIsOpen { DispatchQueue.main.async { self.fitPanel() } }
     }
 
-    @objc private func stopBlinking() {
-        agents.forEach { $0.markSeen() }
-        code.finished = []
-        code.asking = []
-        watchQueue.async { TerminalAgents.clearAllWaiting() }
-        updateLight()
-    }
-
     @objc private func moveRing() {
         model.testProgress = min(Date().timeIntervalSince(testStarted) / Self.testLength, 1)
     }
 
-    private func test(_ mode: Pulser.Mode) {
+    private func test(_ mode: LightMode) {
         testNumber += 1                 // a newer test replaces an older one
         let number = testNumber
         testMode = mode
@@ -532,14 +378,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             self.testTimer?.invalidate()
             self.model.testing = false
             self.updateLight()
-        }
-    }
-
-    @objc private func allowAccess() {
-        AgentWatcher.askForAccess()
-        if let url = URL(string:
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
         }
     }
 
@@ -577,25 +415,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn { SMAppService.openSystemSettingsLoginItems() }
-    }
-
-    @objc private func showSetup() {
-        setupWindow?.close()
-        let window = NSWindow.plain("Connect Apps", SetupView(
-            openSettings: { [weak self] in self?.allowAccess() },
-            done: { [weak self] in self?.setupWindow?.close() }))
-        window.delegate = self
-        setupWindow = window
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-    }
-
-    /// Also ends the checks the setup window makes while it is open.
-    func windowWillClose(_ notification: Notification) {
-        guard let window = setupWindow, notification.object as? NSWindow === window else { return }
-        window.contentView = nil
-        setupWindow = nil
-        checkAccess()
     }
 
     @objc private func showAbout() {
